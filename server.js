@@ -10,6 +10,7 @@ const TIMEOUT_MS = 20000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const UA = 'Mozilla/5.0 (compatible; ExtractShopifyProduct/1.0)';
 const jobs = new Map();
+const settings = { retryDelaySec: 0 };
 
 function normalizeStore(input) {
   let s = String(input || '').trim();
@@ -67,26 +68,44 @@ async function get(url, job) {
   }
 }
 
+// Wait time is re-evaluated against the live settings on every tick, so changing the retry pause takes effect immediately.
+function pauseWaitMs(p) {
+  const d = settings.retryDelaySec * 1000;
+  return d > 0 ? Math.max(p.retryAfterMs, d) : Math.max(p.retryAfterMs, p.backoff) + p.jitter;
+}
+
+async function waitPause(p, isActive = () => true) {
+  for (;;) {
+    const remaining = p.since + pauseWaitMs(p) - Date.now();
+    if (remaining <= 0 || !isActive()) return;
+    await sleep(Math.min(remaining, 300));
+  }
+}
+
 async function getWithRetry(url, job) {
   let attempt = 0;
   for (;;) {
     attempt++;
     while (job.userPaused) await sleep(300);
-    if (job.pauseUntil > Date.now()) await sleep(job.pauseUntil - Date.now());
+    if (job.pause) {
+      const p = job.pause;
+      await waitPause(p, () => job.pause === p);
+      if (job.pause === p) job.pause = null;
+    }
     try {
       const res = await fetchOnce(url);
       return { res, attempts: attempt };
     } catch (e) {
       e.attempts = attempt;
       if (!retryable(e) || attempt >= MAX_ATTEMPTS) throw e;
-      const wait = Math.max(e.retryAfterMs || 0, Math.min(30000, 1000 * 2 ** (attempt - 1))) + Math.random() * 500;
+      const p = { since: Date.now(), retryAfterMs: e.retryAfterMs || 0, backoff: Math.min(30000, 1000 * 2 ** (attempt - 1)), jitter: Math.random() * 500 };
+      job.retries++;
       if (e.status === 429) {
         job.rateLimitHits++;
-        job.pauseUntil = Math.max(job.pauseUntil, Date.now() + wait);
+        if (!job.pause || p.since + pauseWaitMs(p) > job.pause.since + pauseWaitMs(job.pause)) job.pause = p;
       } else {
-        await sleep(wait);
+        await waitPause(p);
       }
-      job.retries++;
     }
   }
 }
@@ -118,53 +137,94 @@ function imageOf(data) {
   return src.startsWith('//') ? 'https:' + src : src;
 }
 
-async function loadUrls(job, urls) {
-  let next = 0;
-  const worker = async () => {
-    while (next < urls.length) {
-      while (job.userPaused) await sleep(300);
-      const url = urls[next++];
-      const jsUrl = url.split('?')[0].replace(/\/$/, '') + '.js';
-      try {
-        const { res, attempts } = await get(jsUrl, job);
-        let data;
-        try { data = await res.json(); } catch { throw new FetchError('Invalid JSON', 200, 'Invalid JSON response'); }
-        job.products.push({
-          url, jsUrl, id: data.id, title: data.title,
-          variantCount: Array.isArray(data.variants) ? data.variants.length : 0,
-          image: imageOf(data), attempts, json: data,
-        });
-      } catch (e) {
-        job.errors.push({ url, jsUrl, status: e.status ?? 0, reason: e.reason || 'Error', message: e.message, attempts: e.attempts || 1 });
-      }
-      job.loaded++;
+async function worker(job) {
+  while (job.queue.length) {
+    while (job.userPaused) await sleep(300);
+    const url = job.queue.shift();
+    if (!url) break;
+    const jsUrl = url.split('?')[0].replace(/\/$/, '') + '.js';
+    try {
+      const { res, attempts } = await get(jsUrl, job);
+      let data;
+      try { data = await res.json(); } catch { throw new FetchError('Invalid JSON', 200, 'Invalid JSON response'); }
+      job.products.push({
+        url, jsUrl, id: data.id, title: data.title,
+        variantCount: Array.isArray(data.variants) ? data.variants.length : 0,
+        image: imageOf(data), attempts, json: data,
+      });
+    } catch (e) {
+      job.errors.push({ url, jsUrl, status: e.status ?? 0, reason: e.reason || 'Error', message: e.message, attempts: e.attempts || 1 });
     }
-  };
-  await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+    job.loaded++;
+  }
+}
+
+function startWorkers(job) {
+  while (job.workers < CONCURRENCY) {
+    job.workers++;
+    worker(job).finally(() => {
+      job.workers--;
+      if (job.queue.length) startWorkers(job);
+      else if (!job.workers && job.status === 'loading') job.status = 'done';
+    });
+  }
+}
+
+const MYSHOPIFY_RE = /[a-z0-9][a-z0-9-]*\.myshopify\.com/i;
+
+async function probe(url) {
+  try {
+    const res = await fetch(url, { headers: { 'User-Agent': UA, Accept: 'text/html,*/*' }, redirect: 'follow', signal: AbortSignal.timeout(TIMEOUT_MS) });
+    return { res, body: await res.text() };
+  } catch (e) {
+    return { error: e };
+  }
+}
+
+// Shopify if the homepage source references *.myshopify.com, or {origin}/admin lands on a Shopify admin/login page.
+async function assertShopify(origin, job) {
+  job.commands.push(curlFor(origin + '/'));
+  const home = await probe(origin + '/');
+  if (home.body && MYSHOPIFY_RE.test(home.body)) return;
+
+  job.commands.push(curlFor(origin + '/admin'));
+  const admin = await probe(origin + '/admin');
+  if (admin.res) {
+    const finalHost = new URL(admin.res.url).hostname;
+    const shopifyHost = /(^|\.)myshopify\.com$/i.test(finalHost) || /(^|\.)shopify\.com$/i.test(finalHost);
+    if (shopifyHost || (/\/admin/.test(new URL(admin.res.url).pathname) && MYSHOPIFY_RE.test(admin.body))) return;
+  }
+
+  if (home.error && admin.error) {
+    throw new Error(`Cannot reach ${origin} (${home.error.cause?.code || home.error.message}). Check the domain and try again.`);
+  }
+  throw new Error(`${new URL(origin).hostname} is a non-Shopify website: no *.myshopify.com found in its source code and ${origin}/admin is not a Shopify admin page.`);
 }
 
 async function runJob(job) {
   try {
     job.status = 'discovering';
+    await assertShopify(job.origin, job);
     const urls = await collectProductUrls(job.origin, job);
     job.total = urls.length;
     if (!urls.length) throw new Error('No product URLs found in sitemap.xml');
     job.status = 'loading';
-    await loadUrls(job, urls);
-    job.status = 'done';
+    job.queue = urls.slice();
+    startWorkers(job);
   } catch (e) {
     job.status = 'error';
     job.error = e.message;
   }
 }
 
-async function retryFailed(job) {
-  const urls = job.errors.map((e) => e.url);
-  job.errors = [];
-  job.loaded -= urls.length;
+function retryFailed(job, reason) {
+  const sel = job.errors.filter((e) => !reason || e.reason === reason);
+  job.errors = job.errors.filter((e) => !sel.includes(e));
+  job.loaded -= sel.length;
+  job.queue.push(...sel.map((e) => e.url));
   job.status = 'loading';
-  await loadUrls(job, urls);
-  job.status = 'done';
+  startWorkers(job);
+  return sel.length;
 }
 
 function failureBreakdown(job) {
@@ -178,7 +238,7 @@ function progressOf(job) {
     id: job.id, origin: job.origin, status: job.status, error: job.error,
     total: job.total, loaded: job.loaded, errorCount: job.errors.length,
     failureBreakdown: failureBreakdown(job), retries: job.retries, rateLimitHits: job.rateLimitHits,
-    paused: job.pauseUntil > Date.now(), userPaused: job.userPaused,
+    paused: !!job.pause, userPaused: job.userPaused,
     productSitemaps: job.productSitemaps,
     commands: job.commands.slice(0, 5),
     current: [...job.current],
@@ -205,6 +265,16 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
 
+    if (url.pathname === '/api/settings') {
+      if (req.method === 'GET') return sendJson(res, 200, settings);
+      if (req.method === 'POST') {
+        const n = Number(JSON.parse((await readBody(req)) || '{}').retryDelaySec);
+        if (!Number.isFinite(n) || n < 0 || n > 3600) return sendJson(res, 400, { error: 'retryDelaySec must be a number between 0 and 3600' });
+        settings.retryDelaySec = n;
+        return sendJson(res, 200, settings);
+      }
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/start') {
       const body = JSON.parse((await readBody(req)) || '{}');
       let origin;
@@ -212,8 +282,8 @@ const server = http.createServer(async (req, res) => {
       const id = crypto.randomUUID();
       const job = {
         id, origin, status: 'queued', total: 0, loaded: 0,
-        products: [], errors: [], commands: [], productSitemaps: [],
-        retries: 0, rateLimitHits: 0, pauseUntil: 0, userPaused: false, current: new Set(),
+        products: [], errors: [], queue: [], workers: 0, commands: [], productSitemaps: [],
+        retries: 0, rateLimitHits: 0, pause: null, userPaused: false, current: new Set(),
       };
       jobs.set(id, job);
       runJob(job);
@@ -224,9 +294,19 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && rt) {
       const job = jobs.get(rt[1]);
       if (!job) return sendJson(res, 404, { error: 'Job not found' });
-      if (job.status !== 'done' || !job.errors.length) return sendJson(res, 400, { error: 'Nothing to retry' });
-      retryFailed(job);
-      return sendJson(res, 200, { ok: true });
+      let reason;
+      try { reason = JSON.parse((await readBody(req)) || '{}').reason; } catch {}
+      if (!['loading', 'done'].includes(job.status) || !job.errors.some((e) => !reason || e.reason === reason)) return sendJson(res, 400, { error: 'Nothing to retry' });
+      return sendJson(res, 200, { ok: true, requeued: retryFailed(job, reason) });
+    }
+
+    const er = url.pathname.match(/^\/api\/jobs\/([\w-]+)\/errors$/);
+    if (req.method === 'GET' && er) {
+      const job = jobs.get(er[1]);
+      if (!job) return sendJson(res, 404, { error: 'Job not found' });
+      const reason = url.searchParams.get('reason');
+      const list = job.errors.filter((e) => !reason || e.reason === reason);
+      return sendJson(res, 200, { total: list.length, errors: list.slice(0, 500) });
     }
 
     const ctl = url.pathname.match(/^\/api\/jobs\/([\w-]+)\/(pause|resume)$/);

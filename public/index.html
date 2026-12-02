@@ -35,9 +35,17 @@
   #lightbox div { color:#fff; font-size:14px; text-align:center; }
   .hidden { display:none !important; }
   a { color:#2c6ecb; }
+  header { position:sticky; top:0; z-index:50; background:var(--card); border-bottom:1px solid var(--border); padding:8px 16px; display:flex; justify-content:flex-end; align-items:center; gap:8px; }
+  header label { color:var(--muted); }
+  header input { width:80px; padding:6px 8px; border:1px solid var(--border); border-radius:6px; font-size:14px; }
+  .jslink { font-size:12px; display:block; margin-top:2px; }
 </style>
 </head>
 <body>
+<header>
+  <label for="retryDelay">Pause before retry (seconds, 0 = auto backoff)</label>
+  <input type="number" id="retryDelay" min="0" max="3600" step="1" value="0">
+</header>
 <main>
   <section id="start" class="card">
     <h1>Shopify Product Analyser</h1>
@@ -55,13 +63,14 @@
     <div class="bar"><div id="barFill"></div></div>
     <div id="counts" class="muted"></div>
     <div id="current" class="muted" style="margin-top:8px;font-size:12px;word-break:break-all"></div>
-    <div id="failBreak" class="err" style="margin-top:8px"></div>
+    <div id="failBreak" style="margin-top:8px"></div>
     <div class="row" style="margin-top:12px">
       <button id="pause" class="secondary">Pause</button>
       <button id="snapshot" class="secondary">View results so far (new window)</button>
     </div>
     <details style="margin-top:12px"><summary class="muted">curl commands used (first 5)</summary><div id="cmds"></div></details>
     <p id="progErr" class="err"></p>
+    <button id="startOver" class="hidden">Start over</button>
   </section>
 
   <section id="results" class="hidden">
@@ -130,8 +139,8 @@ $('form').addEventListener('submit', async (e) => {
 // Returns true when the job reached a terminal state.
 async function handle(j) {
   $('cmds').innerHTML = (j.commands || []).map((c) => `<code class="cmd">${esc(c)}</code>`).join('');
-  $('current').innerHTML = (j.current || []).length ? 'Currently fetching:<br>' + j.current.map(esc).join('<br>') : '';
-  if (j.status === 'error') { $('progErr').textContent = 'Error: ' + j.error; $('phase').textContent = ''; return true; }
+  $('current').innerHTML = (j.current || []).length ? 'Currently fetching:<br>' + j.current.map((u) => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join('<br>') : '';
+  if (j.status === 'error') { $('progErr').textContent = 'Error: ' + j.error; $('phase').textContent = ''; $('startOver').classList.remove('hidden'); return true; }
   if (j.status === 'discovering' || j.status === 'queued') {
     $('phase').textContent = 'Reading sitemap.xml and locating product URLs…';
   } else if (j.status === 'loading') {
@@ -139,7 +148,7 @@ async function handle(j) {
     $('barFill').style.width = (j.total ? (j.loaded / j.total) * 100 : 0) + '%';
     $('counts').textContent = `${j.loaded} / ${j.total} processed` + (j.errorCount ? ` (${j.errorCount} failed)` : '')
       + (j.retries ? ` · ${j.retries} automatic retries` : '') + (j.paused ? ' · paused: store is rate limiting, backing off…' : '');
-    $('failBreak').innerHTML = Object.entries(j.failureBreakdown || {}).map(([r, n]) => `${n} × ${esc(r)}`).join('<br>');
+    renderFailGroups(j.failureBreakdown || {});
   } else if (j.status === 'done') {
     const full = await (await fetch('/api/jobs/' + jobId)).json();
     products = full.products;
@@ -147,6 +156,38 @@ async function handle(j) {
     return true;
   }
   return false;
+}
+
+const failCounts = {};
+async function fillFailGroup(d) {
+  const reason = d.dataset.reason;
+  const r = await fetch(`/api/jobs/${jobId}/errors?reason=${encodeURIComponent(reason)}`);
+  if (!r.ok) return;
+  const { errors, total } = await r.json();
+  d.querySelector('.list').innerHTML = errors.map((e) => `<div><a href="${esc(e.jsUrl)}" target="_blank" rel="noopener">${esc(e.jsUrl)}</a> <span class="muted">· ${e.attempts} attempt(s)</span></div>`).join('')
+    + (total > errors.length ? `<div class="muted">…and ${total - errors.length} more</div>` : '');
+}
+function renderFailGroups(breakdown) {
+  const box = $('failBreak');
+  for (const d of [...box.children]) if (!(d.dataset.reason in breakdown)) { delete failCounts[d.dataset.reason]; d.remove(); }
+  for (const [reason, n] of Object.entries(breakdown)) {
+    let d = [...box.children].find((x) => x.dataset.reason === reason);
+    if (!d) {
+      d = document.createElement('details');
+      d.dataset.reason = reason;
+      d.innerHTML = '<summary class="err" style="cursor:pointer"></summary><div style="margin:6px 0"><button class="secondary">Retry these</button></div><div class="list" style="font-size:12px;word-break:break-all"></div>';
+      d.addEventListener('toggle', () => { if (d.open) fillFailGroup(d); });
+      d.querySelector('button').onclick = async (ev) => {
+        ev.target.disabled = true;
+        await fetch(`/api/jobs/${jobId}/retry`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason }) });
+        ev.target.disabled = false;
+      };
+      box.appendChild(d);
+    }
+    d.querySelector('summary').textContent = `${n} × ${reason}`;
+    if (d.open && failCounts[reason] !== n) fillFailGroup(d);
+    failCounts[reason] = n;
+  }
 }
 
 let tracker = 0;
@@ -203,7 +244,7 @@ function renderRows() {
   $('rows').innerHTML = list.map((p) => `<tr>
     <td>${p.image ? `<img class="thumb" loading="lazy" src="${esc(thumb(p.image))}" data-full="${esc(p.image)}" data-title="${esc(p.title)}" alt="">` : '<span class="noimg"></span>'}</td>
     <td>${esc(p.title)}</td>
-    <td><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.url)}</a></td>
+    <td><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.url)}</a><a class="jslink" href="${esc(p.jsUrl)}" target="_blank" rel="noopener" title="Open product .js in a new tab (e.g. to pass a Cloudflare check)">${esc(p.jsUrl)}</a></td>
     <td class="num">${p.variantCount}</td>
     <td><button data-id="${p.id}">View JSON</button></td></tr>`).join('');
 }
@@ -269,6 +310,19 @@ $('refresh').onclick = loadSnapshot;
   if (q) { snapshotMode = true; jobId = q; $('again').classList.add('hidden'); $('refresh').classList.remove('hidden'); loadSnapshot(); }
 }
 $('again').onclick = () => show('start');
+$('startOver').onclick = () => location.reload();
+
+const postDelay = () => {
+  const n = Math.max(0, Number($('retryDelay').value) || 0);
+  fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ retryDelaySec: n }) });
+  try { localStorage.setItem('retryDelaySec', n); } catch {}
+};
+$('retryDelay').addEventListener('input', postDelay);
+(async () => {
+  let saved; try { saved = localStorage.getItem('retryDelaySec'); } catch {}
+  if (saved !== null && saved !== undefined) { $('retryDelay').value = saved; postDelay(); }
+  else { try { $('retryDelay').value = (await (await fetch('/api/settings')).json()).retryDelaySec; } catch {} }
+})();
 </script>
 </body>
 </html>
