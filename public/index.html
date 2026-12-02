@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shopify Product Analyser</title>
+<style>
+  :root { --bg:#f6f6f7; --card:#fff; --text:#202223; --muted:#6d7175; --accent:#008060; --border:#dfe3e8; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:1000px; margin:0 auto; padding:32px 16px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:24px; margin-bottom:16px; }
+  h1 { margin:0 0 16px; font-size:22px; }
+  input[type=text] { width:100%; padding:10px 12px; border:1px solid var(--border); border-radius:6px; font-size:15px; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:8px 14px; font-size:14px; cursor:pointer; white-space:nowrap; }
+  button.secondary { background:#fff; color:var(--text); border:1px solid var(--border); }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; gap:8px; }
+  .muted { color:var(--muted); }
+  .bar { height:10px; background:var(--border); border-radius:5px; overflow:hidden; margin:12px 0 4px; }
+  .bar > div { height:100%; background:var(--accent); width:0; transition:width .2s; }
+  table { width:100%; border-collapse:collapse; }
+  th,td { text-align:left; padding:8px; border-bottom:1px solid var(--border); vertical-align:top; word-break:break-all; }
+  th { cursor:pointer; user-select:none; white-space:nowrap; }
+  td.num, th.num { text-align:right; }
+  pre { background:#1e1e1e; color:#d4d4d4; padding:12px; border-radius:6px; overflow:auto; max-height:70vh; font-size:12px; margin:0; }
+  code.cmd { display:block; background:#f1f2f3; padding:6px 8px; border-radius:4px; margin-top:4px; word-break:break-all; font-size:12px; }
+  .err { color:#c0392b; }
+  dialog { border:0; border-radius:8px; width:min(900px,95vw); padding:20px; }
+  dialog::backdrop { background:rgba(0,0,0,.5); }
+  img.thumb { width:48px; height:48px; object-fit:cover; border-radius:4px; border:1px solid var(--border); cursor:zoom-in; background:#f1f2f3; display:block; }
+  .noimg { width:48px; height:48px; border-radius:4px; background:#f1f2f3; display:block; }
+  #lightbox { position:fixed; inset:0; background:rgba(0,0,0,.85); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; z-index:100; cursor:zoom-out; padding:24px; }
+  #lightbox img { max-width:95vw; max-height:85vh; object-fit:contain; border-radius:4px; background:#fff; }
+  #lightbox div { color:#fff; font-size:14px; text-align:center; }
+  .hidden { display:none !important; }
+  a { color:#2c6ecb; }
+</style>
+</head>
+<body>
+<main>
+  <section id="start" class="card">
+    <h1>Shopify Product Analyser</h1>
+    <p class="muted">Enter a Shopify store URL. The server reads <code>/sitemap.xml</code>, finds every product, and fetches each product's <code>.js</code> JSON.</p>
+    <form id="form" class="row">
+      <input type="text" id="url" placeholder="e.g. https://store.example.com" required autofocus>
+      <button type="submit" id="go">Analyse</button>
+    </form>
+    <p id="startErr" class="err"></p>
+  </section>
+
+  <section id="progress" class="card hidden">
+    <h1>Loading products…</h1>
+    <div id="phase" class="muted"></div>
+    <div class="bar"><div id="barFill"></div></div>
+    <div id="counts" class="muted"></div>
+    <div id="current" class="muted" style="margin-top:8px;font-size:12px;word-break:break-all"></div>
+    <div id="failBreak" class="err" style="margin-top:8px"></div>
+    <div class="row" style="margin-top:12px">
+      <button id="pause" class="secondary">Pause</button>
+      <button id="snapshot" class="secondary">View results so far (new window)</button>
+    </div>
+    <details style="margin-top:12px"><summary class="muted">curl commands used (first 5)</summary><div id="cmds"></div></details>
+    <p id="progErr" class="err"></p>
+  </section>
+
+  <section id="results" class="hidden">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <div>
+          <h1 id="resTitle" style="margin:0"></h1>
+          <div id="resSub" class="muted"></div>
+        </div>
+        <div class="row"><button id="refresh" class="secondary hidden">Refresh</button><button id="retry" class="hidden">Retry failed</button><button class="secondary" id="again">New store</button></div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <input type="text" id="filter" placeholder="Filter by title or URL">
+      </div>
+    </div>
+    <div class="card" style="overflow-x:auto">
+      <table>
+        <thead><tr>
+          <th></th>
+          <th data-k="title">Product</th>
+          <th data-k="url">Link</th>
+          <th data-k="variantCount" class="num">Variants</th>
+          <th></th>
+        </tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <div id="errBox" class="card hidden"></div>
+  </section>
+</main>
+
+<dialog id="dlg">
+  <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
+    <strong id="dlgTitle"></strong>
+    <div class="row"><button class="secondary" id="copy">Copy</button><button id="close">Close</button></div>
+  </div>
+  <pre id="json"></pre>
+</dialog>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let snapshotMode = false, jobId, products = [], sortKey = 'variantCount', sortDir = -1;
+
+function show(id) { ['start','progress','results'].forEach((s) => $(s).classList.toggle('hidden', s !== id)); }
+
+$('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('startErr').textContent = '';
+  $('go').disabled = true;
+  try {
+    const r = await fetch('/api/start', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url: $('url').value }) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error);
+    jobId = j.id;
+    $('progErr').textContent = '';
+    $('barFill').style.width = '0';
+    $('counts').textContent = '';
+    $('pause').textContent = 'Pause';
+    show('progress');
+    track();
+  } catch (err) { $('startErr').textContent = err.message; }
+  $('go').disabled = false;
+});
+
+// Returns true when the job reached a terminal state.
+async function handle(j) {
+  $('cmds').innerHTML = (j.commands || []).map((c) => `<code class="cmd">${esc(c)}</code>`).join('');
+  $('current').innerHTML = (j.current || []).length ? 'Currently fetching:<br>' + j.current.map(esc).join('<br>') : '';
+  if (j.status === 'error') { $('progErr').textContent = 'Error: ' + j.error; $('phase').textContent = ''; return true; }
+  if (j.status === 'discovering' || j.status === 'queued') {
+    $('phase').textContent = 'Reading sitemap.xml and locating product URLs…';
+  } else if (j.status === 'loading') {
+    $('phase').textContent = `Found ${j.total} products in ${j.productSitemaps.length || 1} product sitemap(s). Fetching JSON…` + (j.userPaused ? ' (PAUSED)' : '');
+    $('barFill').style.width = (j.total ? (j.loaded / j.total) * 100 : 0) + '%';
+    $('counts').textContent = `${j.loaded} / ${j.total} processed` + (j.errorCount ? ` (${j.errorCount} failed)` : '')
+      + (j.retries ? ` · ${j.retries} automatic retries` : '') + (j.paused ? ' · paused: store is rate limiting, backing off…' : '');
+    $('failBreak').innerHTML = Object.entries(j.failureBreakdown || {}).map(([r, n]) => `${n} × ${esc(r)}`).join('<br>');
+  } else if (j.status === 'done') {
+    const full = await (await fetch('/api/jobs/' + jobId)).json();
+    products = full.products;
+    renderResults(full);
+    return true;
+  }
+  return false;
+}
+
+let tracker = 0;
+function track() {
+  const me = ++tracker;
+  let finished = false;
+  let polling = false;
+  const fallback = async () => {
+    if (finished || me !== tracker) return;
+    polling = true;
+    const j = await (await fetch('/api/jobs/' + jobId)).json();
+    if (await handle(j)) finished = true; else setTimeout(fallback, 700);
+  };
+  let ws;
+  try { ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?job=${jobId}`); }
+  catch { return fallback(); }
+  let handling = false;
+  ws.onmessage = async (ev) => {
+    if (finished || handling || me !== tracker) return;
+    handling = true;
+    try { if (await handle(JSON.parse(ev.data))) { finished = true; ws.close(); } } finally { handling = false; }
+  };
+  ws.onclose = ws.onerror = () => { if (!finished && !polling) fallback(); };
+}
+
+function renderResults(j) {
+  show('results');
+  $('resTitle').textContent = new URL(j.origin).host;
+  const totalVariants = products.reduce((a, p) => a + p.variantCount, 0);
+  $('resSub').textContent = `${products.length} products loaded · ${totalVariants} variants total` + (j.errors.length ? ` · ${j.errors.length} failed` : '');
+  $('retry').classList.toggle('hidden', !j.errors.length || j.status !== 'done' || snapshotMode);
+  if (j.status !== 'done') $('resSub').textContent += ` · snapshot: ${j.loaded} / ${j.total} processed (${j.status}${j.userPaused ? ', paused' : ''})`;
+  if (j.errors.length) {
+    const groups = {};
+    j.errors.forEach((e) => (groups[e.reason] ||= []).push(e));
+    $('errBox').classList.remove('hidden');
+    $('errBox').innerHTML = '<strong>Failed products</strong> <span class="muted">(transient errors were already retried up to 6 times)</span>'
+      + Object.entries(groups).map(([reason, list]) => `<details style="margin-top:8px"><summary class="err">${list.length} × ${esc(reason)}</summary>`
+        + list.slice(0, 200).map((e) => `<div><a href="${esc(e.jsUrl)}" target="_blank" rel="noopener">${esc(e.jsUrl)}</a> <span class="muted">· ${e.attempts} attempt(s)</span></div>`).join('')
+        + (list.length > 200 ? `<div class="muted">…and ${list.length - 200} more</div>` : '') + '</details>').join('');
+  } else $('errBox').classList.add('hidden');
+  renderRows();
+}
+
+const thumb = (u) => u + (u.includes('?') ? '&' : '?') + 'width=96';
+
+function renderRows() {
+  const f = $('filter').value.toLowerCase();
+  const list = products.filter((p) => !f || (p.title || '').toLowerCase().includes(f) || p.url.toLowerCase().includes(f));
+  list.sort((a, b) => {
+    const x = a[sortKey], y = b[sortKey];
+    return (typeof x === 'number' ? x - y : String(x).localeCompare(String(y))) * sortDir;
+  });
+  $('rows').innerHTML = list.map((p) => `<tr>
+    <td>${p.image ? `<img class="thumb" loading="lazy" src="${esc(thumb(p.image))}" data-full="${esc(p.image)}" data-title="${esc(p.title)}" alt="">` : '<span class="noimg"></span>'}</td>
+    <td>${esc(p.title)}</td>
+    <td><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.url)}</a></td>
+    <td class="num">${p.variantCount}</td>
+    <td><button data-id="${p.id}">View JSON</button></td></tr>`).join('');
+}
+
+$('filter').addEventListener('input', renderRows);
+document.querySelectorAll('th[data-k]').forEach((th) => th.addEventListener('click', () => {
+  const k = th.dataset.k;
+  sortDir = sortKey === k ? -sortDir : 1; sortKey = k; renderRows();
+}));
+
+const lb = document.createElement('div');
+lb.id = 'lightbox'; lb.className = 'hidden';
+lb.innerHTML = '<img alt=""><div></div>';
+document.body.appendChild(lb);
+const closeLb = () => lb.classList.add('hidden');
+lb.addEventListener('click', closeLb);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeLb(); });
+
+$('rows').addEventListener('click', async (e) => {
+  if (e.target.classList.contains('thumb')) {
+    lb.querySelector('img').src = e.target.dataset.full;
+    lb.querySelector('div').textContent = e.target.dataset.title;
+    lb.classList.remove('hidden');
+    return;
+  }
+  const id = e.target.dataset.id;
+  if (!id) return;
+  const p = products.find((x) => String(x.id) === id);
+  $('dlgTitle').textContent = p.title;
+  $('json').textContent = 'Loading…';
+  $('dlg').showModal();
+  const data = await (await fetch(`/api/jobs/${jobId}/products/${id}`)).json();
+  $('json').textContent = JSON.stringify(data, null, 2);
+});
+$('close').onclick = () => $('dlg').close();
+$('copy').onclick = () => navigator.clipboard.writeText($('json').textContent);
+$('retry').onclick = async () => {
+  $('retry').disabled = true;
+  const r = await fetch(`/api/jobs/${jobId}/retry`, { method: 'POST' });
+  $('retry').disabled = false;
+  if (!r.ok) return;
+  $('barFill').style.width = '0';
+  show('progress');
+  track();
+};
+$('pause').onclick = async () => {
+  const paused = $('pause').textContent === 'Pause';
+  await fetch(`/api/jobs/${jobId}/${paused ? 'pause' : 'resume'}`, { method: 'POST' });
+  $('pause').textContent = paused ? 'Resume' : 'Pause';
+};
+$('snapshot').onclick = () => window.open(`/?job=${jobId}`, '_blank');
+
+async function loadSnapshot() {
+  const r = await fetch(`/api/jobs/${jobId}/results`);
+  if (!r.ok) { document.body.innerHTML = '<main><p class="err">Job not found (server may have restarted).</p></main>'; return; }
+  const j = await r.json();
+  products = j.products;
+  renderResults(j);
+}
+$('refresh').onclick = loadSnapshot;
+{
+  const q = new URLSearchParams(location.search).get('job');
+  if (q) { snapshotMode = true; jobId = q; $('again').classList.add('hidden'); $('refresh').classList.remove('hidden'); loadSnapshot(); }
+}
+$('again').onclick = () => show('start');
+</script>
+</body>
+</html>

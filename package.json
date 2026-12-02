@@ -1,0 +1,12 @@
+{
+  "name": "extract-shopify-product",
+  "version": "1.0.0",
+  "description": "Crawl a Shopify store's sitemap and analyse its products",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
